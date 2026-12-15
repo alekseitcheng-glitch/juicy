@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
 # CONFIG
 # -------------------------------
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-SHIPHUB_API_KEY = os.environ["SHIPHUB_API_KEY"]
+YAMBLOX_API_KEY = os.environ["YAMBLOX_API_KEY"]
 PAYMEGATE_API_KEY = os.environ["PAYMEGATE_API_KEY"]
 PAYMEGATE_WEBHOOK_SECRET = os.getenv("PAYMEGATE_WEBHOOK_SECRET", "")
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
@@ -42,18 +43,22 @@ LABEL_PRICE_USD = os.getenv("LABEL_PRICE_USD", "5.00")
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 SUPPORT_HANDLE = os.getenv("SUPPORT_HANDLE", "@support")
 HEALTH_PORT = int(os.getenv("HEALTH_PORT", "8000"))
-BASE_URL = "https://shiphub-production.up.railway.app"
-DB_PATH = os.getenv("DB_PATH", "bot_data.db")
+YAMBLOX_BASE_URL = "https://api.yamblox.com"
+DB_PATH = os.getenv("DB_PATH", "/data/bot_data.db")
 MAX_WEIGHT_LBS = 69.0
 
 KEY_INPUT, SENDER, RECIPIENT = range(3)
 BOT_APP = None
+BOT_LOOP: asyncio.AbstractEventLoop | None = None
 
 
 # -------------------------------
 # SQLITE PERSISTENCE
 # -------------------------------
 def get_db() -> sqlite3.Connection:
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
@@ -65,7 +70,7 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS keys_store (
                 code TEXT PRIMARY KEY,
-                status TEXT NOT NULL DEFAULT 'unused', -- unused | pending | used
+                status TEXT NOT NULL DEFAULT 'unused',
                 claimed_by INTEGER,
                 used_by INTEGER,
                 tracking_id TEXT,
@@ -246,8 +251,8 @@ def verify_paymegate_signature(raw_body: bytes, headers_dict: dict[str, str]) ->
 
 
 def notify_user_with_key(chat_id: int, key_code: str, order_id: str) -> None:
-    if BOT_APP is None:
-        logger.warning("BOT_APP not initialized yet; cannot send key for order %s", order_id)
+    if BOT_APP is None or BOT_LOOP is None:
+        logger.warning("Bot loop not ready; cannot send key for order %s", order_id)
         return
 
     text = (
@@ -257,9 +262,14 @@ def notify_user_with_key(chat_id: int, key_code: str, order_id: str) -> None:
         f"Send /redeem {key_code} to generate your shipping label."
     )
 
-    future = BOT_APP.create_task(BOT_APP.bot.send_message(chat_id=chat_id, text=text))
+    future = asyncio.run_coroutine_threadsafe(
+        BOT_APP.bot.send_message(chat_id=chat_id, text=text),
+        BOT_LOOP,
+    )
     future.add_done_callback(
-        lambda t: logger.error("Failed sending key message: %s", t.exception()) if t.exception() else None
+        lambda fut: logger.error("Failed sending Telegram key: %s", fut.exception())
+        if fut.exception()
+        else None
     )
 
 
@@ -334,17 +344,17 @@ def run_http_server() -> None:
 
 
 # -------------------------------
-# ASYNC SHIPPING HELPERS
+# YAMBLOX SHIPPING HELPERS
 # -------------------------------
 async def select_service(client: httpx.AsyncClient) -> dict:
-    headers = {"X-API-Key": SHIPHUB_API_KEY}
-    resp = await client.get(f"{BASE_URL}/api/user/services", headers=headers)
+    headers = {"X-API-Key": YAMBLOX_API_KEY}
+    resp = await client.get(f"{YAMBLOX_BASE_URL}/api/user/services", headers=headers)
     resp.raise_for_status()
     payload = resp.json()
 
     services = payload.get("data") if payload.get("success") else None
     if not services:
-        raise RuntimeError("No shipping services returned for this account.")
+        raise RuntimeError("No shipping services returned by Yamblox for this account.")
 
     for service in services:
         if "priority" in str(service.get("name", "")).lower():
@@ -370,7 +380,7 @@ async def create_shipping_label(
     reference: str = "ORDER",
 ) -> dict:
     headers = {
-        "X-API-Key": SHIPHUB_API_KEY,
+        "X-API-Key": YAMBLOX_API_KEY,
         "Content-Type": "application/json",
     }
 
@@ -409,7 +419,7 @@ async def create_shipping_label(
             payload["label_id"] = str(service["id"])
 
         resp = await client.post(
-            f"{BASE_URL}/api/user/create-order",
+            f"{YAMBLOX_BASE_URL}/api/user/create-order",
             json=payload,
             headers=headers,
         )
@@ -417,7 +427,7 @@ async def create_shipping_label(
         data = resp.json()
 
     if not data.get("success") or not isinstance(data.get("data"), dict):
-        raise RuntimeError(data.get("error") or data.get("message") or "Label API returned failure.")
+        raise RuntimeError(data.get("error") or data.get("message") or "Yamblox returned failure.")
 
     label_data = data["data"]
     barcode_status = label_data.get("barcodes_status")
@@ -425,7 +435,7 @@ async def create_shipping_label(
         raise RuntimeError(f"Label barcode status is '{barcode_status}', not complete.")
 
     if not label_data.get("tracking_id"):
-        raise RuntimeError("Label response missing tracking_id.")
+        raise RuntimeError("Yamblox response missing tracking_id.")
 
     return label_data
 
@@ -449,7 +459,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await send_checkout_link(update.effective_user.id, update.effective_chat.id, update.message.reply_text)
+    await send_checkout_link(
+        update.effective_user.id,
+        update.effective_chat.id,
+        update.message.reply_text,
+    )
 
 
 async def send_checkout_link(user_id: int, chat_id: int, reply_fn) -> None:
@@ -460,7 +474,9 @@ async def send_checkout_link(user_id: int, chat_id: int, reply_fn) -> None:
             await reply_fn("Checkout link missing from PayMeGate response. Please try again.")
             return
 
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"Pay ${LABEL_PRICE_USD} Now", url=checkout_url)]])
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton(f"Pay ${LABEL_PRICE_USD} Now", url=checkout_url)]]
+        )
         await reply_fn(
             f"Pay ${LABEL_PRICE_USD} USD to receive your single-use label key automatically:\n\n"
             "Once payment clears, I will send your key here.",
@@ -482,9 +498,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_fn=query.message.reply_text,
         )
     elif query.data == "redeem":
-        await query.message.reply_text(
-            "Send your key now.\nExample: USPS-XXXX-XXXX-XXXX"
-        )
+        await query.message.reply_text("Send your key now.\nExample: USPS-XXXX-XXXX-XXXX")
         return KEY_INPUT
     elif query.data == "stats":
         count = get_user_label_count(update.effective_user.id)
@@ -534,9 +548,7 @@ async def process_key(update: Update, context: ContextTypes.DEFAULT_TYPE, key: s
 async def sender_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts = [x.strip() for x in update.message.text.split(",")]
     if len(parts) < 5 or not all(parts[:5]):
-        await update.message.reply_text(
-            "Invalid format. Use:\nName, Address, City, State, ZIP"
-        )
+        await update.message.reply_text("Invalid format. Use:\nName, Address, City, State, ZIP")
         return SENDER
 
     context.user_data["from_info"] = {
@@ -572,7 +584,9 @@ async def recipient_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return RECIPIENT
 
     if weight <= 0 or weight > MAX_WEIGHT_LBS:
-        await update.message.reply_text(f"Weight must be greater than 0 and up to {MAX_WEIGHT_LBS:g} lbs.")
+        await update.message.reply_text(
+            f"Weight must be greater than 0 and up to {MAX_WEIGHT_LBS:g} lbs."
+        )
         return RECIPIENT
 
     to_info = {
@@ -716,6 +730,11 @@ async def view_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("\n".join(lines))
 
 
+async def post_init(application) -> None:
+    global BOT_LOOP
+    BOT_LOOP = asyncio.get_running_loop()
+
+
 # -------------------------------
 # MAIN
 # -------------------------------
@@ -727,7 +746,7 @@ def main() -> None:
     http_thread.start()
     logger.info("HTTP health & webhook server running on port %s", HEALTH_PORT)
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
     BOT_APP = app
 
     conv_handler = ConversationHandler(
